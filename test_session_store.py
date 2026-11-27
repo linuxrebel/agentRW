@@ -519,6 +519,65 @@ def test_bad_request_retry_folds_the_real_window():
     print("  400 retry folds the caller's window           ok")
 
 
+def test_tool_refusal_is_remembered_and_keep_alive_sent():
+    # A model that refuses a schema must not be sent one again: every call used
+    # to pay a rejected round trip first. keep_alive rides along for local models
+    # only, so Ollama's prompt cache survives idle gaps.
+    import types
+    sent = []
+    def fake_create(**kw):
+        sent.append(kw)
+        if "tools" in kw:
+            err = ca.BadRequestError.__new__(ca.BadRequestError)
+            Exception.__init__(err, "registry.ollama.ai/library/m does not support tools")
+            raise err
+        msg = types.SimpleNamespace(tool_calls=None, content="ok", reasoning=None)
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+    orig = ca.client.chat.completions.create
+    ca.client.chat.completions.create = fake_create
+    ca._no_tool_models.discard("notools")
+    try:
+        assert ca.call_llm("notools", [{"role": "user", "content": "hi"}]) == "ok"
+        assert len(sent) == 2, "first call: rejected, then retried without"
+        sent.clear()
+        assert ca.call_llm("notools", [{"role": "user", "content": "hi"}]) == "ok"
+        assert len(sent) == 1 and "tools" not in sent[0], "second call must skip the schema"
+        assert sent[0]["extra_body"]["keep_alive"] == ca.KEEP_ALIVE
+        sent.clear()
+        ca.call_llm("x:cloud", [{"role": "user", "content": "hi"}], send_tools=False)
+        assert "keep_alive" not in (sent[0]["extra_body"] or {}), "cloud: no keep_alive"
+    finally:
+        ca.client.chat.completions.create = orig
+        ca._no_tool_models.discard("notools")
+    print("  tool refusal remembered, keep_alive local-only ok")
+
+
+def test_prewarm_reads_both_prompts_and_skips_cloud():
+    seen = []
+    orig = ca.call_llm
+    ca.call_llm = lambda model, msgs, **kw: seen.append((msgs[0]["content"], kw)) or ""
+    try:
+        assert ca.prewarm("x:cloud", [None], {"num_ctx": None, "token_budget": 100}) is None
+        t = ca.prewarm("local", [None], {"num_ctx": 2048, "token_budget": 100})
+        t.join(5)
+    finally:
+        ca.call_llm = orig
+    full = ca.build_prompt(pull=False)
+    assert seen[0][0] == ca.build_prompt(pull=True)
+    assert full.startswith(seen[1][0]) and "TOOLS\n=====" not in seen[1][0], \
+        "second warm-up is the full prompt's shared prefix, up to the tool list"
+    assert all(kw["max_tokens"] == 1 and kw["num_ctx"] == 2048 for _, kw in seen)
+    print("  prewarm reads both prompts, skips cloud       ok")
+
+
+def test_tool_list_is_last_in_the_prompt():
+    # The tool list is the only part that changes between steps; Ollama's prompt
+    # cache stops at the first differing token, so it must come after the rules.
+    p = ca.build_prompt(pull=False)
+    assert p.index("RULES") < p.index("TOOLS\n====="), "tool list must follow the rules"
+    print("  tool list after the rules (cache-friendly)    ok")
+
+
 def test_reply_text_falls_back_to_reasoning():
     import types
     # content empty (reasoning model hit the length limit before answering)
@@ -1094,6 +1153,9 @@ if __name__ == "__main__":
     test_ingest_max_chunks_guard_trips_before_model()
     test_no_think_sets_reasoning_effort()
     test_bad_request_retry_folds_the_real_window()
+    test_tool_refusal_is_remembered_and_keep_alive_sent()
+    test_tool_list_is_last_in_the_prompt()
+    test_prewarm_reads_both_prompts_and_skips_cloud()
     test_ingest_guards_empty_digest()
     test_parse_use_request()
     test_pull_prompt_lists_names_and_use_protocol()

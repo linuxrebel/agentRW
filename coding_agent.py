@@ -2529,12 +2529,27 @@ def run(model: str, gpu_layers: Optional[int] = None,
         _active_tools.discard("recall")
     messages[0] = {"role": "system", "content": build_prompt()}
     _warm = prewarm(model, layers_ref, cfg)
-    if _warm is not None:
-        print(f"[Warm-up] loading {model} and reading its prompt in the background.")
     _n_here = store.prior_sessions_for_cwd(str(_agent_cwd[0]))
     if _n_here:
         print(f"[Recall] {_n_here} past session(s) here. "
               f"/recall <topic> to pull, or I'll check when unsure.")
+    if _warm is not None:
+        # Hold the prompt until the warm-up is done: a first message typed now
+        # would only queue behind it. Ctrl+C skips ahead; the turn loop still waits.
+        msg = "Preloading the environment, which could take a few minutes"
+        try:
+            if sys.stdout.isatty():
+                i, spin = 0, "|/-\\"
+                while _warm.is_alive():
+                    print(f"\r{msg} {spin[i % 4]}", end="", flush=True)
+                    i += 1
+                    _warm.join(0.2)
+                print(f"\r{msg} — ready.")
+            else:
+                print(msg + "...")
+                _warm.join()
+        except KeyboardInterrupt:
+            print("\n[Warm-up] skipped waiting; it continues in the background.")
 
     def remember(role: str, content: str, summary: str = "",
                  pinned: bool = False, no_index: bool = False,

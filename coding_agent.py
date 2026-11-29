@@ -39,7 +39,7 @@ You are a coding assistant with file tools. Act immediately — never ask permis
 RULES
 =====
 1. NEVER output code as text. To write/create a file, call write_file — do not display code in chat.
-   write_file({"filename":"/home/james/foo.py","content":"#!/usr/bin/env python3\n..."})
+   write_file({"filename":"/abs/path/foo.py","content":"#!/usr/bin/env python3\n..."})
 2. Paths: copy character-for-character from [PATHS] tags. Never alter dots, dashes, or extensions.
 3. write_file: COMPLETE content only — no pseudocode, no placeholders, no ellipsis.
 4. Never use sudo/su/doas/pkexec. run_command runs as the current user only.
@@ -165,7 +165,6 @@ def loaded_context(model: str, num_ctx: Optional[int] = None) -> int:
     if num_ctx:
         return num_ctx
     try:
-        import urllib.request
         req = urllib.request.Request(
             f"{OLLAMA_URL}/api/show",
             data=json.dumps({"model": model}).encode(),
@@ -862,9 +861,6 @@ def load_plugins(d: Path) -> Dict[str, Any]:
     return found
 
 
-# Kept: the old name is what the tests and any external caller use.
-load_plugin_tools = load_plugins
-
 def recall_tool(query: str, all: bool = False) -> Dict[str, Any]:
     """Search past sessions for prior context. all=True searches every directory."""
     store = _active_store[0]
@@ -1486,18 +1482,26 @@ class SessionStore:
     def live(self) -> bool:
         return self.db is not None and self.session_id is not None
 
+    def _exec(self, sql: str, args: tuple = (), commit: bool = False):
+        """One statement that never raises: its first row, or None when the
+        store is down, the statement fails, or it was a committed write."""
+        if not self.live:
+            return None
+        try:
+            cur = self.db.execute(sql, args)
+            if commit:
+                self.db.commit()
+                return None
+            return cur.fetchone()
+        except sqlite3.Error:
+            return None
+
     def add(self, seq: int, role: str, content: str, summary: str = "",
             no_index: bool = False) -> None:
-        if not self.live:
-            return
-        try:
-            self.db.execute(
-                "INSERT INTO messages (session_id, seq, role, content, summary, no_index) "
-                "VALUES (?,?,?,?,?,?)",
-                (self.session_id, seq, role, content, summary, int(no_index)))
-            self.db.commit()
-        except sqlite3.Error:
-            pass
+        self._exec(
+            "INSERT INTO messages (session_id, seq, role, content, summary, no_index) "
+            "VALUES (?,?,?,?,?,?)",
+            (self.session_id, seq, role, content, summary, int(no_index)), commit=True)
 
     def _ensure_fts(self) -> None:
         """Create the FTS5 shadow index + triggers, migrate old DBs, backfill once.
@@ -1566,8 +1570,12 @@ class SessionStore:
                        "WHERE messages_fts MATCH ? AND m.session_id != ? "
                        "AND (? IS NULL OR s.cwd = ?) "
                        "ORDER BY bm25(messages_fts) LIMIT ?")
+                # Each word as a quoted FTS5 string: bare, `coding_agent.py`,
+                # `auth-bug` and `don't` are syntax errors, swallowed below
+                # and reported as "no matches".
+                fts_q = " ".join('"' + w.replace('"', '""') + '"' for w in query.split())
                 rows = self.db.execute(
-                    sql, (query, self.session_id, cwd, cwd, k)).fetchall()
+                    sql, (fts_q, self.session_id, cwd, cwd, k)).fetchall()
             else:
                 like = f"%{query}%"
                 sql = ("SELECT m.session_id, m.seq, s.cwd, m.summary, "
@@ -1583,61 +1591,27 @@ class SessionStore:
             return []
 
     def has_prior_history(self) -> bool:
-        if not self.live:
-            return False
-        try:
-            row = self.db.execute(
-                "SELECT 1 FROM messages WHERE session_id != ? LIMIT 1",
-                (self.session_id,)).fetchone()
-            return row is not None
-        except sqlite3.Error:
-            return False
+        return self._exec("SELECT 1 FROM messages WHERE session_id != ? LIMIT 1",
+                          (self.session_id,)) is not None
 
     def prior_sessions_for_cwd(self, cwd: str) -> int:
-        if not self.live:
-            return 0
-        try:
-            row = self.db.execute(
-                "SELECT COUNT(*) FROM sessions WHERE cwd = ? AND id != ?",
-                (cwd, self.session_id)).fetchone()
-            return row[0] if row else 0
-        except sqlite3.Error:
-            return 0
+        row = self._exec("SELECT COUNT(*) FROM sessions WHERE cwd = ? AND id != ?",
+                         (cwd, self.session_id))
+        return row[0] if row else 0
 
     def mark_folded(self, seq: int) -> None:
-        if not self.live:
-            return
-        try:
-            self.db.execute(
-                "UPDATE messages SET folded=1 WHERE session_id=? AND seq=?",
-                (self.session_id, seq))
-            self.db.commit()
-        except sqlite3.Error:
-            pass
+        self._exec("UPDATE messages SET folded=1 WHERE session_id=? AND seq=?",
+                   (self.session_id, seq), commit=True)
 
     def set_state(self, key: str, value: str) -> None:
-        if not self.live:
-            return
-        try:
-            self.db.execute(
-                "INSERT INTO state (session_id, key, value) VALUES (?,?,?) "
-                "ON CONFLICT(session_id, key) DO UPDATE SET value=excluded.value",
-                (self.session_id, key, value))
-            self.db.commit()
-        except sqlite3.Error:
-            pass
+        self._exec("INSERT INTO state (session_id, key, value) VALUES (?,?,?) "
+                   "ON CONFLICT(session_id, key) DO UPDATE SET value=excluded.value",
+                   (self.session_id, key, value), commit=True)
 
     def save_artifact(self, path: str) -> None:
-        if not self.live:
-            return
-        try:
-            self.db.execute(
-                "INSERT INTO artifacts (session_id, saved, path) VALUES (?,?,?)",
-                (self.session_id, datetime.now().isoformat(timespec="seconds"),
-                 path))
-            self.db.commit()
-        except sqlite3.Error:
-            pass
+        self._exec("INSERT INTO artifacts (session_id, saved, path) VALUES (?,?,?)",
+                   (self.session_id, datetime.now().isoformat(timespec="seconds"), path),
+                   commit=True)
 
     def export_markdown(self) -> str:
         """The whole session as markdown — including what was folded away.
@@ -1671,28 +1645,18 @@ class SessionStore:
 
     def counts(self) -> Tuple[int, int]:
         """(messages stored, of which folded out of the window)."""
-        if not self.live:
-            return (0, 0)
-        try:
-            row = self.db.execute(
-                "SELECT COUNT(*), COALESCE(SUM(folded),0) FROM messages WHERE session_id=?",
-                (self.session_id,)).fetchone()
-            return (row[0], row[1])
-        except sqlite3.Error:
-            return (0, 0)
+        row = self._exec(
+            "SELECT COUNT(*), COALESCE(SUM(folded),0) FROM messages WHERE session_id=?",
+            (self.session_id,))
+        return (row[0], row[1]) if row else (0, 0)
 
     def find_digest(self, path: str, content_hash: str) -> "Optional[dict]":
         """Cached digest for this exact file content, or None."""
-        if not self.live:
-            return None
-        try:
-            row = self.db.execute(
-                "SELECT id, path, cwd, content_hash, lines, n_chunks, digest, "
-                "model, created FROM file_digests "
-                "WHERE path=? AND content_hash=? ORDER BY id DESC LIMIT 1",
-                (path, content_hash)).fetchone()
-        except sqlite3.Error:
-            return None
+        row = self._exec(
+            "SELECT id, path, cwd, content_hash, lines, n_chunks, digest, "
+            "model, created FROM file_digests "
+            "WHERE path=? AND content_hash=? ORDER BY id DESC LIMIT 1",
+            (path, content_hash))
         if not row:
             return None
         keys = ("id", "path", "cwd", "content_hash", "lines", "n_chunks",
@@ -1727,22 +1691,6 @@ class SessionStore:
         except sqlite3.Error:
             self.db.rollback()
             return None
-
-    def chunks_for(self, path: str) -> list:
-        """Chunks of the newest digest for path: (chunk_no, start, end, summary)."""
-        if not self.live:
-            return []
-        try:
-            row = self.db.execute(
-                "SELECT id FROM file_digests WHERE path=? ORDER BY id DESC LIMIT 1",
-                (path,)).fetchone()
-            if not row:
-                return []
-            return list(self.db.execute(
-                "SELECT chunk_no, start_line, end_line, summary FROM file_chunks "
-                "WHERE digest_id=? ORDER BY chunk_no", (row[0],)))
-        except sqlite3.Error:
-            return []
 
 
 # -----------------------------
@@ -2142,7 +2090,7 @@ def prewarm(model: str, layers_ref: list, cfg: Dict[str, Any]) -> Optional[threa
 # -----------------------------
 try:
     from prompt_toolkit import prompt as _pt_prompt
-    from prompt_toolkit.formatted_text import ANSI as _ANSI
+    from prompt_toolkit.formatted_text import ANSI as _PT_ANSI
     from prompt_toolkit.key_binding import KeyBindings as _KB
 
     _kb = _KB()
@@ -2156,7 +2104,7 @@ try:
         event.current_buffer.validate_and_handle()
 
     def _read_input(prompt_str: str) -> str:
-        return _pt_prompt(_ANSI(prompt_str), key_bindings=_kb, multiline=True)
+        return _pt_prompt(_PT_ANSI(prompt_str), key_bindings=_kb, multiline=True)
 
     _INPUT_HINT = " [Alt+Enter=newline, ``` block=multiline]"
 
@@ -3077,7 +3025,8 @@ def run(model: str, gpu_layers: Optional[int] = None,
                 })
                 final = call_llm(model, messages, gpu_layers=layers_ref,
                                  max_tokens=cfg["max_tokens"], num_ctx=cfg["num_ctx"],
-                                 token_budget=cfg["token_budget"], store=store)
+                                 token_budget=cfg["token_budget"], store=store,
+                                 send_tools=False)   # no schema: we just said stop calling
                 if final:
                     print(f"{ASSISTANT_COLOR}Assistant:{RESET_COLOR} {final}")
                     remember("assistant", final)

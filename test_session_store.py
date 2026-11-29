@@ -184,6 +184,27 @@ def test_search_finds_past_sessions_by_keyword():
         print("  recall finds past-session keyword hits         ok")
 
 
+def test_search_survives_punctuation_in_the_query():
+    # Live: /recall coding_agent.py, auth-bug and don't each raised an FTS5
+    # syntax error, which search() swallowed and reported as "no matches" —
+    # filenames and hyphenated words are exactly what people recall by.
+    with tempfile.TemporaryDirectory() as d:
+        store = ca.SessionStore(Path(d) / "s.db", model="test", cwd="/proj/a")
+        if not store.fts:
+            print("  (fts5 unavailable — skipping punctuation test)  ok")
+            return
+        cur_session = store.session_id
+        _seed(store, [(10, 1, "user", "fix the auth-bug in coding_agent.py, don't skip it",
+                       "auth bug", False)])
+        store.session_id = cur_session
+        for q in ("coding_agent.py", "auth-bug", "don't", 'say "hi"'):
+            if q == 'say "hi"':
+                store.search(q, cwd=None, k=4)      # must not raise; no match is fine
+                continue
+            assert store.search(q, cwd=None, k=4), f"{q!r} must find the message"
+    print("  recall survives punctuation in the query        ok")
+
+
 def test_search_scope_is_cwd_by_default_and_global_on_demand():
     with tempfile.TemporaryDirectory() as d:
         store = ca.SessionStore(Path(d) / "s.db", model="test", cwd="/proj/a")
@@ -341,9 +362,11 @@ def test_digest_roundtrip_and_cache():
         assert hit and hit["digest"] == "does X and Y"
         assert hit["n_chunks"] == 2
         assert store.find_digest("/proj/a/big.py", "hash2") is None, "changed hash = miss"
-        chunks = store.chunks_for("/proj/a/big.py")
+        chunks = store.db.execute(
+            "SELECT chunk_no, summary FROM file_chunks WHERE digest_id=? "
+            "ORDER BY chunk_no", (did,)).fetchall()
         assert [c[0] for c in chunks] == [0, 1]
-        assert chunks[1][3] == "part two"
+        assert chunks[1][1] == "part two"
         print("  digest round-trip + hash cache                 ok")
 
 
@@ -379,7 +402,8 @@ def test_ingest_file_maps_reduces_and_caches():
             assert calls["n"] == 3, "2 map calls + 1 reduce"
             row = store.find_digest(str(f), ca._file_hash(str(f)))
             assert row and row["digest"] == res["digest"]
-            assert len(store.chunks_for(str(f))) == 2
+            assert store.db.execute("SELECT COUNT(*) FROM file_chunks WHERE digest_id=?",
+                                    (row["id"],)).fetchone()[0] == 2
             # second run hits cache: no new call_llm
             before = calls["n"]
             res2 = ca.ingest_file(str(f), "m", store, [None], {"num_ctx": 2048, "token_budget": 2048})
@@ -939,6 +963,31 @@ def test_a_bare_slash_does_not_crash_the_loop():
     print("  a bare / is a no-op, not a traceback            ok")
 
 
+def test_tool_cap_final_answer_is_asked_without_tools():
+    """Past the per-turn tool cap the harness says "stop making tool calls" and
+    asks once more. It sent the tool schema with that request, inviting exactly
+    the call it had just forbidden — which then printed as the answer."""
+    with tempfile.TemporaryDirectory() as d:
+        saved = (ca._read_input, ca._turn_reply, ca.call_llm, ca.prewarm,
+                 ca.SESSION_DB, ca._agent_cwd[0])
+        inputs = iter(["list it", "exit"])
+        final_kw = []
+        ca._read_input = lambda _p: next(inputs)
+        ca._turn_reply = lambda *a, **k: ("list", [("list_files", {"path": d}, "")])
+        ca.call_llm = lambda model, msgs, **kw: final_kw.append(kw) or "done"
+        ca.prewarm = lambda *a, **k: None
+        ca.SESSION_DB = Path(d) / "s.db"
+        ca._agent_cwd[0] = Path(d)
+        try:
+            ca.run("test-model:latest", num_ctx=2048)
+        finally:
+            (ca._read_input, ca._turn_reply, ca.call_llm, ca.prewarm,
+             ca.SESSION_DB, ca._agent_cwd[0]) = saved
+    assert final_kw, "the capped turn must ask for a final answer"
+    assert final_kw[-1].get("send_tools") is False, final_kw[-1]
+    print("  tool-cap final answer is asked without tools     ok")
+
+
 def test_schema_describes_parameters_not_their_names():
     """JSON Schema's `description` says what a parameter MEANS. It used to
     repeat the parameter's own name for every argument of every tool, so a
@@ -1134,6 +1183,7 @@ if __name__ == "__main__":
     test_a_broken_store_does_not_stop_the_agent()
     test_oversized_single_result_is_capped()
     test_search_finds_past_sessions_by_keyword()
+    test_search_survives_punctuation_in_the_query()
     test_search_scope_is_cwd_by_default_and_global_on_demand()
     test_no_index_rows_are_not_recalled()
     test_backfill_indexes_preexisting_rows()
@@ -1171,6 +1221,7 @@ if __name__ == "__main__":
     test_budget_never_exceeds_the_window()
     test_useless_use_tools_call_is_answered_not_printed()
     test_a_bare_slash_does_not_crash_the_loop()
+    test_tool_cap_final_answer_is_asked_without_tools()
     test_schema_describes_parameters_not_their_names()
     test_native_tool_calls_are_kept_as_data()
     test_names_mentioned_is_format_independent()

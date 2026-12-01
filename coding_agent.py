@@ -590,6 +590,16 @@ def _run_capped(cmd: str, timeout: int, cwd: Optional[str] = None,
             hit_cap.is_set())
 
 
+def _head_tail(s: str, cap: int) -> str:
+    """Keep both ends of long output: the command at the start, the traceback
+    or summary at the end. Head-only truncation dropped exactly the part that
+    said what went wrong."""
+    if len(s) <= cap:
+        return s
+    head = cap * 3 // 8
+    return f"{s[:head]}\n… [{len(s) - cap:,} chars cut] …\n{s[-(cap - head):]}"
+
+
 def run_command_tool(cmd: str, timeout: int = 30) -> Dict[str, Any]:
     """Run a shell command as the current user. Returns stdout, stderr, returncode."""
     # Catches the model reaching for sudo by habit. NOT a security boundary:
@@ -604,8 +614,8 @@ def run_command_tool(cmd: str, timeout: int = 30) -> Dict[str, Any]:
     try:
         out, err, rc, truncated = _run_capped(cmd, timeout)
         result = {
-            "stdout": out[:4000],
-            "stderr": err[:2000],
+            "stdout": _head_tail(out, 4000),
+            "stderr": _head_tail(err, 2000),
             "returncode": rc,
         }
         if truncated:
@@ -1109,13 +1119,16 @@ def _meta_schema() -> List[Dict[str, Any]]:
                        "required": ["names"]}}}]
 
 
-def build_prompt(pull: bool = False) -> str:
+def build_prompt(pull: bool = False, text_tools: bool = True) -> str:
     if pull:
         return _pull_prompt()
+    # text_tools=False: the schema alone describes the tools. For a model with
+    # native tool calling the text copy was ~50 tokens a tool read twice; A/B on
+    # ornith:latest and qwen3.5 scored 18/18 with and without it.
     tools = "".join(
         _tool_block(name, fn)
         for name, fn in TOOL_REGISTRY.items() if name in _active_tools
-    )
+    ) if text_tools else "(see the tool schema)\n"
     dirs = "\n".join(f"  {d}" for d in [_agent_cwd[0], *_extra_write_dirs])
     return SYSTEM_PROMPT.replace("{{tool_list_repr}}", tools) \
                         .replace("{{writable_dirs}}", dirs) \
@@ -1176,7 +1189,10 @@ def _turn_reply(messages, model, layers_ref, cfg, store, baseline):
         return r1, []
     _active_tools.clear()
     _active_tools.update(want)
-    messages[0] = {"role": "system", "content": build_prompt(pull=False)}
+    # Pass 1 always sends a schema, so a model that refuses one is already in
+    # _no_tool_models here — and the text is then its only tool description.
+    messages[0] = {"role": "system", "content": build_prompt(
+        pull=False, text_tools=model in _no_tool_models)}
     r2 = call_llm(model, messages, gpu_layers=layers_ref,
                   max_tokens=cfg["max_tokens"], num_ctx=cfg["num_ctx"],
                   token_budget=cfg["token_budget"], send_tools=True, store=store)

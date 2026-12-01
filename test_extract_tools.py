@@ -419,6 +419,23 @@ def test_advertising_defaults():
     assert {"plugin_default", "core_opted_out"} <= set(registry)
 
 
+def test_run_command_keeps_head_and_tail():
+    """stdout[:4000] kept the start and dropped the end — where a traceback or
+    a test summary is. Long output keeps both ends and says what was cut."""
+    import coding_agent as ca
+    r = ca.run_command_tool(
+        "python3 -c \"import sys; [print('line', i) for i in range(3000)]; "
+        "print('FINAL ERROR'); print('err tail', file=sys.stderr)\"")
+    out = r["stdout"]
+    assert out.startswith("line 0"), out[:40]
+    assert "FINAL ERROR" in out, "the end of the output must survive"
+    assert "chars cut" in out, "the cut must be visible"
+    assert len(out) < 4200, len(out)
+    assert "err tail" in r["stderr"]
+    short = ca.run_command_tool("echo hello")["stdout"]
+    assert short.strip() == "hello", short     # short output untouched
+
+
 if __name__ == "__main__":
     test_extract_tools()
     test_advertising_defaults()
@@ -427,6 +444,7 @@ if __name__ == "__main__":
     test_json_tool_call_format()
     test_output_is_capped()
     test_run_command_reports_timeout()
+    test_run_command_keeps_head_and_tail()
     test_schema_description_is_capped()
     test_path_echo_matches_windows_paths()
     test_ui_arg_mapping()

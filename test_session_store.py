@@ -1093,6 +1093,40 @@ def test_use_tools_call_activates_and_reruns():
     print("  use_tools activates then re-runs with schema     ok")
 
 
+def test_pass2_text_tools_only_for_models_without_native_tools():
+    """Pass 2 sends the pulled tools' schema. A native-tool model read them
+    twice — schema and a text copy, ~50 tokens a tool. A/B on ornith:latest and
+    qwen3.5: 18/18 tasks either way. A model that refused the schema still
+    needs the text, since it is then the only description it gets."""
+    active = set(ca._active_tools)
+    orig, seen = ca.call_llm, []
+    try:
+        def fake(model, messages, **kw):
+            seen.append(messages[0]["content"])
+            return ('use_tools(names="read_file")' if len(seen) % 2
+                    else 'read_file({"filename":"/x"})')
+        ca.call_llm = fake
+        cfg = {"num_ctx": None, "token_budget": ca.TOKEN_BUDGET, "max_tokens": 200}
+        for model in ("native-model", "texty-model"):
+            msgs = [{"role": "system", "content": "seed"},
+                    {"role": "user", "content": "read /x"}]
+            ca._turn_reply(msgs, model, [None], cfg, None, {"read_file"})
+        ca._no_tool_models.add("texty-model")
+        msgs = [{"role": "system", "content": "seed"},
+                {"role": "user", "content": "read /x"}]
+        ca._turn_reply(msgs, "texty-model", [None], cfg, None, {"read_file"})
+    finally:
+        ca.call_llm = orig
+        ca._no_tool_models.discard("texty-model")
+        ca._active_tools.clear()
+        ca._active_tools.update(active)
+    native_p2, texty_p2 = seen[1], seen[5]
+    sig = ca._sig_repr(ca.TOOL_REGISTRY["read_file"])
+    assert "RULES" in native_p2 and sig not in native_p2, "native model: schema only"
+    assert sig in texty_p2, "no-native-tools model keeps the text description"
+    print("  pass 2 text tools only without native tools     ok")
+
+
 def test_path_and_filename_are_interchangeable():
     # read_file takes `filename`, edit_file takes `path`. A model that called one
     # carries the name to the next; live that cost two wasted steps in a row.
@@ -1227,6 +1261,7 @@ if __name__ == "__main__":
     test_names_mentioned_is_format_independent()
     test_toolbox_is_offered_as_a_tool()
     test_use_tools_call_activates_and_reruns()
+    test_pass2_text_tools_only_for_models_without_native_tools()
     test_path_and_filename_are_interchangeable()
     test_edit_file_states_its_contract()
     test_tools_returned_to_the_box_each_step()

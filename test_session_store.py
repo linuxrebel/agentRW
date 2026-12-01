@@ -1127,6 +1127,81 @@ def test_pass2_text_tools_only_for_models_without_native_tools():
     print("  pass 2 text tools only without native tools     ok")
 
 
+def test_real_call_with_the_toolbox_arguments_is_a_pull():
+    """Live: pass 1 offers only use_tools(names), and the model answered
+    run_command({"names":"run_command"}) — the right tool in the toolbox's
+    arguments. Dispatching it failed on a missing cmd and never sent the real
+    schema, so the next step made the same mistake until the 3-error guard.
+    A call that cannot run as written is a request for that tool."""
+    active, orig, native = set(ca._active_tools), ca.call_llm, list(ca._native)
+    cfg = {"num_ctx": None, "token_budget": ca.TOKEN_BUDGET, "max_tokens": 200}
+
+    def step(first):
+        replies, sent = [first, 'run_command({"cmd":"echo hi"})'], []
+
+        def fake(model, messages, **kw):
+            sent.append(set(ca._active_tools) if kw.get("schema") is None else "toolbox")
+            return replies[len(sent) - 1]
+        ca.call_llm = fake
+        msgs = [{"role": "system", "content": "seed"}, {"role": "user", "content": "go"}]
+        _, tools = ca._turn_reply(msgs, "m", [None], cfg, None, set(ca.CORE_TOOLS))
+        return sent, tools
+    try:
+        ca._native[:] = [[]]
+        for bad in ('run_command({"names":"run_command"})',
+                    'run_command({"names":"run_command","cmd":"ls"})'):
+            sent, tools = step(bad)
+            assert sent == ["toolbox", {"run_command"}], (bad, sent)
+            assert tools == [("run_command", {"cmd": "echo hi"})], (bad, tools)
+        # Calls that can run are still dispatched untouched, in one model call:
+        # complete, under a path alias, and with the path left for
+        # _fill_missing_path to supply from the turn.
+        for good in ('run_command({"cmd":"ls"})', 'read_file({"path":"/x"})',
+                     'edit_file({"old_str":"a","new_str":"b"})'):
+            sent, tools = step(good)
+            assert sent == ["toolbox"] and len(tools) == 1, (good, sent, tools)
+    finally:
+        ca.call_llm = orig
+        ca._native[:] = native
+        ca._active_tools.clear()
+        ca._active_tools.update(active)
+    print("  a call in the toolbox's arguments is a pull      ok")
+
+
+def test_integers_sent_as_strings_are_accepted():
+    """Live: run_command(timeout="15000") raised float + str, three turns in a
+    row, and the command had already started when it did. The schema says
+    integer; models send "15000" anyway."""
+    rc, rf = ca.run_command_tool, ca.read_file_tool
+    assert ca._normalise_args(rc, {"cmd": "ls", "timeout": "15"}) == {"cmd": "ls", "timeout": 15}
+    assert ca._normalise_args(rf, {"path": "/x", "max_lines": " 5 "}) \
+        == {"filename": "/x", "max_lines": 5}
+    # a string parameter that looks like a number stays a string, and what is
+    # not an integer is left for the tool to refuse
+    assert ca._normalise_args(rc, {"cmd": "15"}) == {"cmd": "15"}
+    assert ca._normalise_args(rc, {"cmd": "ls", "timeout": "soon"})["timeout"] == "soon"
+    out = rc(**ca._normalise_args(rc, {"cmd": "echo hi", "timeout": "15"}))
+    assert out.get("stdout") == "hi\n", out
+    print("  integers sent as strings are accepted            ok")
+
+
+def test_run_command_timeout_is_in_seconds_and_capped():
+    """Live: the model sent 10000 and 15000, meaning milliseconds. In seconds
+    that is hours, so one hung command would have held the session that long."""
+    orig, seen = ca._run_capped, []
+    ca._run_capped = lambda cmd, timeout, **kw: seen.append(timeout) or ("", "", 0, False)
+    try:
+        for asked in (15000, 600, 45):
+            ca.run_command_tool("true", timeout=asked)
+        ca.run_command_tool("true")
+    finally:
+        ca._run_capped = orig
+    assert seen == [600, 600, 45, 30], seen
+    doc = ca.run_command_tool.param_docs["timeout"]
+    assert "Seconds" in doc and str(ca.MAX_COMMAND_SECONDS) in doc, doc
+    print("  run_command timeout is seconds, capped           ok")
+
+
 def test_path_and_filename_are_interchangeable():
     # read_file takes `filename`, edit_file takes `path`. A model that called one
     # carries the name to the next; live that cost two wasted steps in a row.
@@ -1262,6 +1337,9 @@ if __name__ == "__main__":
     test_toolbox_is_offered_as_a_tool()
     test_use_tools_call_activates_and_reruns()
     test_pass2_text_tools_only_for_models_without_native_tools()
+    test_real_call_with_the_toolbox_arguments_is_a_pull()
+    test_integers_sent_as_strings_are_accepted()
+    test_run_command_timeout_is_in_seconds_and_capped()
     test_path_and_filename_are_interchangeable()
     test_edit_file_states_its_contract()
     test_tools_returned_to_the_box_each_step()

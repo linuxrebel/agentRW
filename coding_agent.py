@@ -600,6 +600,10 @@ def _head_tail(s: str, cap: int) -> str:
     return f"{s[:head]}\n… [{len(s) - cap:,} chars cut] …\n{s[-(cap - head):]}"
 
 
+# Models send milliseconds: timeout=15000 is over four hours.
+MAX_COMMAND_SECONDS = 600
+
+
 def run_command_tool(cmd: str, timeout: int = 30) -> Dict[str, Any]:
     """Run a shell command as the current user. Returns stdout, stderr, returncode."""
     # Catches the model reaching for sudo by habit. NOT a security boundary:
@@ -611,6 +615,7 @@ def run_command_tool(cmd: str, timeout: int = 30) -> Dict[str, Any]:
             "error": "privilege_escalation_blocked",
             "hint": "This agent runs as the current user. Re-run the command yourself if you need elevation.",
         }
+    timeout = min(timeout, MAX_COMMAND_SECONDS)
     try:
         out, err, rc, truncated = _run_capped(cmd, timeout)
         result = {
@@ -926,6 +931,7 @@ list_files_tool.param_docs = {
 }
 run_command_tool.param_docs = {
     "cmd": "The shell command to run, as you would type it.",
+    "timeout": f"Seconds, at most {MAX_COMMAND_SECONDS}.",
 }
 ingest_tool.param_docs = {
     "path": "Absolute path of the file to digest.",
@@ -1135,6 +1141,23 @@ def build_prompt(pull: bool = False, text_tools: bool = True) -> str:
                         .replace("{{", "{").replace("}}", "}")
 
 
+def _can_run(name: str, args: Dict[str, Any]) -> bool:
+    """Could dispatch run this call? False for arguments the tool does not
+    declare, or required ones missing. A missing path is let through, since
+    _fill_missing_path may know it; so is an unknown tool, which dispatch answers."""
+    fn = TOOL_REGISTRY.get(name)
+    if fn is None:
+        return True
+    args = _normalise_args(fn, args)
+    sig = inspect.signature(fn)
+    try:
+        sig.bind_partial(**args)
+    except TypeError:
+        return False
+    return all(p in args or p in _PATH_ALIASES or prm.default is not prm.empty
+               for p, prm in sig.parameters.items())
+
+
 def _turn_reply(messages, model, layers_ref, cfg, store, baseline):
     """One step of a turn: back to the toolbox, take a tool, use it, put it down.
 
@@ -1181,10 +1204,13 @@ def _turn_reply(messages, model, layers_ref, cfg, store, baseline):
         # A model that skips the toolbox and just emits the call it wants.
         # Discarding it printed a real write_file call to the user as prose.
         real = [c for c in calls if c[0] != "use_tools"]
-        if real:
+        if real and all(_can_run(c[0], c[1]) for c in real):
             _active_tools.update(c[0] for c in real)
             return r1, real
-        want = names_mentioned(r1)          # format-independent last resort
+        # Right tool, toolbox's arguments — run_command(names="run_command").
+        # It has not seen that tool's schema yet, so send it: a pull.
+        want = list(dict.fromkeys(c[0] for c in real if c[0] in TOOL_REGISTRY)) \
+            or names_mentioned(r1)          # format-independent last resort
     if not want:
         return r1, []
     _active_tools.clear()
@@ -2391,6 +2417,14 @@ def _normalise_args(fn, args: Dict[str, Any]) -> Dict[str, Any]:
             if alias != want and alias in out and alias not in params:
                 out[want] = out.pop(alias)
                 break
+    # An integer sent as a string: timeout="15000" reached run_command and
+    # raised only after the command had started.
+    for p, prm in params.items():
+        if prm.annotation is int and isinstance(out.get(p), str):
+            try:
+                out[p] = int(out[p])
+            except ValueError:
+                pass                      # not an integer: the tool's error stands
     return out
 
 
